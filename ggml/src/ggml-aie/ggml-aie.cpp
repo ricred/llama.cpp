@@ -24,6 +24,9 @@
 
 #include "aie_kernels.h"
 
+// HIP runtime for GPU→CPU data transfer on unified memory
+#include <hip/hip_runtime.h>
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +35,45 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+
+// Helper: check if tensor data is in GPU VRAM (HIP allocation)
+static bool aie_tensor_is_gpu(const struct ggml_tensor * t) {
+    if (!t || !t->buffer) return false;
+    const char * name = ggml_backend_buffer_name(t->buffer);
+    return name && strstr(name, "ROCm") != nullptr;
+}
+
+// Helper: copy tensor data from GPU to host buffer
+// Returns a host pointer that the CPU kernels can use
+// If the data is already on host, returns the original pointer
+struct aie_tensor_host_data {
+    void * host_ptr;
+    void * alloc_ptr;  // non-null if we allocated a temp buffer
+    size_t size;
+
+    aie_tensor_host_data(const struct ggml_tensor * t) : host_ptr(nullptr), alloc_ptr(nullptr), size(0) {
+        if (!t || !t->data) return;
+        size = ggml_nbytes(t);
+        if (aie_tensor_is_gpu(t)) {
+            alloc_ptr = malloc(size);
+            hipMemcpy(alloc_ptr, t->data, size, hipMemcpyDeviceToHost);
+            host_ptr = alloc_ptr;
+        } else {
+            host_ptr = t->data;
+        }
+    }
+
+    ~aie_tensor_host_data() {
+        if (alloc_ptr) free(alloc_ptr);
+    }
+
+    // Copy result back to GPU if needed
+    void write_back(struct ggml_tensor * t) {
+        if (aie_tensor_is_gpu(t) && alloc_ptr) {
+            hipMemcpy(t->data, alloc_ptr, size, hipMemcpyHostToDevice);
+        }
+    }
+};
 
 #define AIE_NAME "AIE"
 #define AIE_DESC "AMD XDNA 2 AIE-ML NPU"
@@ -254,27 +296,63 @@ static enum ggml_status ggml_backend_aie_graph_compute(ggml_backend_t backend, s
     for (int i = 0; i < cgraph->n_nodes; i++) {
         struct ggml_tensor * node = cgraph->nodes[i];
 
-        // Skip leaf/data tensors
-        if (node->op == GGML_OP_NONE) {
+        // Skip leaf/data tensors and views (views are just tensor aliases)
+        if (node->op == GGML_OP_NONE || ggml_is_view(node)) {
             continue;
         }
 
+        // Copy input data from GPU if needed
+        aie_tensor_host_data src0(node->src[0]);
+        aie_tensor_host_data src1(node->src[1] ? node->src[1] : node->src[0]);
+        aie_tensor_host_data dst(node);
+
         if (node->op == GGML_OP_RMS_NORM) {
-            struct ggml_tensor * src = node->src[0];
-            struct ggml_tensor * weight = node->src[1];
             float eps = 1e-5f;
             memcpy(&eps, &node->op_params[0], sizeof(float));
-            aie_compute_rmsnorm_f32(node, src, weight, eps);
+            aie::kernel::rmsnorm_f32(
+                static_cast<float *>(dst.host_ptr),
+                static_cast<const float *>(src0.host_ptr),
+                static_cast<const float *>(src1.host_ptr),
+                node->src[0]->ne[0],
+                ggml_nrows(node->src[0]),
+                eps
+            );
+            dst.write_back(node);
         } else if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU) {
-            aie_compute_silu_f32(node, node->src[0]);
-        } else if (node->op == GGML_OP_SOFT_MAX) {
-            aie_compute_softmax_f32(node, node->src[0]);
-        } else if (node->op == GGML_OP_MUL) {
-            // Element-wise multiply — used after SiLU gate in FFN
             const int64_t n = ggml_nelements(node);
-            const float * a = static_cast<const float *>(node->src[0]->data);
-            const float * b = static_cast<const float *>(node->src[1]->data);
-            float * d = static_cast<float *>(node->data);
+            const float * s = static_cast<const float *>(src0.host_ptr);
+            float * d = static_cast<float *>(dst.host_ptr);
+            for (int64_t j = 0; j < n; j++) {
+                float x = s[j];
+                d[j] = x / (1.0f + expf(-x));
+            }
+            dst.write_back(node);
+        } else if (node->op == GGML_OP_SOFT_MAX) {
+            // Simple softmax over last dimension
+            const int64_t ne0 = node->src[0]->ne[0];
+            const int64_t nrows = ggml_nrows(node->src[0]);
+            const float * s = static_cast<const float *>(src0.host_ptr);
+            float * d = static_cast<float *>(dst.host_ptr);
+            for (int64_t r = 0; r < nrows; r++) {
+                float max_val = -INFINITY;
+                for (int64_t j = 0; j < ne0; j++) {
+                    if (s[r * ne0 + j] > max_val) max_val = s[r * ne0 + j];
+                }
+                float sum = 0.0f;
+                for (int64_t j = 0; j < ne0; j++) {
+                    d[r * ne0 + j] = expf(s[r * ne0 + j] - max_val);
+                    sum += d[r * ne0 + j];
+                }
+                for (int64_t j = 0; j < ne0; j++) {
+                    d[r * ne0 + j] /= sum;
+                }
+            }
+            dst.write_back(node);
+        } else if (node->op == GGML_OP_MUL) {
+            const int64_t n = ggml_nelements(node);
+            const float * a = static_cast<const float *>(src0.host_ptr);
+            const float * b = static_cast<const float *>(src1.host_ptr);
+            float * d = static_cast<float *>(dst.host_ptr);
 #if AIE_USE_AVX512
             const int64_t n16 = n & ~15;
             for (int64_t j = 0; j < n16; j += 16) {
@@ -290,8 +368,28 @@ static enum ggml_status ggml_backend_aie_graph_compute(ggml_backend_t backend, s
                 d[j] = a[j] * b[j];
             }
 #endif
+            dst.write_back(node);
         } else if (node->op == GGML_OP_ADD) {
-            aie_compute_add_f32(node, node->src[0], node->src[1]);
+            const int64_t n = ggml_nelements(node);
+            const float * a = static_cast<const float *>(src0.host_ptr);
+            const float * b = static_cast<const float *>(src1.host_ptr);
+            float * d = static_cast<float *>(dst.host_ptr);
+#if AIE_USE_AVX512
+            const int64_t n16 = n & ~15;
+            for (int64_t j = 0; j < n16; j += 16) {
+                __m512 va = _mm512_loadu_ps(a + j);
+                __m512 vb = _mm512_loadu_ps(b + j);
+                _mm512_storeu_ps(d + j, _mm512_add_ps(va, vb));
+            }
+            for (int64_t j = n16; j < n; j++) {
+                d[j] = a[j] + b[j];
+            }
+#else
+            for (int64_t j = 0; j < n; j++) {
+                d[j] = a[j] + b[j];
+            }
+#endif
+            dst.write_back(node);
         } else {
             fprintf(stderr, "[%s] Unsupported op: %s\n", AIE_NAME, ggml_op_name(node->op));
             return GGML_STATUS_FAILED;
@@ -394,8 +492,8 @@ static ggml_backend_t ggml_backend_aie_device_init_backend(ggml_backend_dev_t de
 static bool ggml_backend_aie_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     GGML_UNUSED(dev);
 
-    // Plain data tensors (op=NONE) are always supported
-    if (op->op == GGML_OP_NONE) {
+    // Plain data tensors (op=NONE) and view ops are always supported
+    if (op->op == GGML_OP_NONE || ggml_is_view(op)) {
         return true;
     }
 
@@ -449,6 +547,12 @@ static bool ggml_backend_aie_device_supports_buft(ggml_backend_dev_t dev, ggml_b
 // ============================================================
 static bool ggml_backend_aie_device_offload_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     GGML_UNUSED(dev);
+
+    // TODO: Re-enable when HIP VMM allows zero-copy GPU↔CPU access.
+    // Currently disabled because hipMemcpy DtoH/HtoD overhead (6μs/call)
+    // makes NPU offloading slower than GPU for small ops.
+    // With VMM=ON, GPU VRAM is mapped to CPU address space = zero-copy = win.
+    return false;
 
     // Claim the MoE expert routing ops — these are the NPU's primary target
     if (op->op == GGML_OP_SOFT_MAX)    return true;   // MoE gate softmax + attention softmax
