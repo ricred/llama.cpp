@@ -86,6 +86,11 @@
 #include "ggml-openvino.h"
 #endif
 
+#ifdef GGML_USE_AIE
+#include "ggml-aie/ggml-aie.h"
+#endif
+
+
 namespace fs = std::filesystem;
 
 static std::string path_str(const fs::path & path) {
@@ -113,6 +118,11 @@ struct ggml_backend_registry {
     std::vector<ggml_backend_dev_t> devices;
 
     ggml_backend_registry() {
+// AIE registered FIRST — gets priority for offloaded ops (RMS_NORM, SOFT_MAX, SiLU, ADD, MUL)
+// This ensures the NPU claims lightweight ops before GPU, freeing GPU for heavy matmul
+#ifdef GGML_USE_AIE
+        register_backend(ggml_backend_aie_reg());
+#endif
 #ifdef GGML_USE_CUDA
         register_backend(ggml_backend_cuda_reg());
 #endif
