@@ -43,21 +43,20 @@ static bool aie_tensor_is_gpu(const struct ggml_tensor * t) {
     return name && strstr(name, "ROCm") != nullptr;
 }
 
-// Helper: copy tensor data from GPU to host buffer
-// Returns a host pointer that the CPU kernels can use
-// If the data is already on host, returns the original pointer
+// Helper: get tensor data pointer.
+// With VMM=ON, GPU VRAM is mapped to CPU address space — zero-copy access.
+// With VMM=OFF, we need hipMemcpy — but this is now disabled in offload_op.
 struct aie_tensor_host_data {
     void * host_ptr;
-    void * alloc_ptr;  // non-null if we allocated a temp buffer
+    void * alloc_ptr;  // non-null if we allocated a temp buffer (VMM=OFF fallback)
     size_t size;
 
     aie_tensor_host_data(const struct ggml_tensor * t) : host_ptr(nullptr), alloc_ptr(nullptr), size(0) {
         if (!t || !t->data) return;
         size = ggml_nbytes(t);
         if (aie_tensor_is_gpu(t)) {
-            alloc_ptr = malloc(size);
-            hipMemcpy(alloc_ptr, t->data, size, hipMemcpyDeviceToHost);
-            host_ptr = alloc_ptr;
+            // VMM=ON: GPU VRAM is mapped to CPU — zero-copy!
+            host_ptr = t->data;
         } else {
             host_ptr = t->data;
         }
@@ -67,7 +66,7 @@ struct aie_tensor_host_data {
         if (alloc_ptr) free(alloc_ptr);
     }
 
-    // Copy result back to GPU if needed
+    // Copy result back to GPU if needed (VMM=OFF only)
     void write_back(struct ggml_tensor * t) {
         if (aie_tensor_is_gpu(t) && alloc_ptr) {
             hipMemcpy(t->data, alloc_ptr, size, hipMemcpyHostToDevice);
@@ -548,12 +547,11 @@ static bool ggml_backend_aie_device_supports_buft(ggml_backend_dev_t dev, ggml_b
 static bool ggml_backend_aie_device_offload_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     GGML_UNUSED(dev);
 
-    // TODO: Re-enable when HIP VMM allows zero-copy GPU↔CPU access.
-    // Currently disabled because hipMemcpy DtoH/HtoD overhead (6μs/call)
-    // makes NPU offloading slower than GPU for small ops.
-    // With VMM=ON, GPU VRAM is mapped to CPU address space = zero-copy = win.
+    // NPU offload disabled for now — CPU reads from VMM-mapped VRAM are slow.
+    // TODO: Re-enable with dedicated host-side buffers for NPU intermediate results.
     return false;
 
+#if 0  // Enable when we allocate NPU buffers in HOST memory (not VRAM)
     // Claim the MoE expert routing ops — these are the NPU's primary target
     if (op->op == GGML_OP_SOFT_MAX)    return true;   // MoE gate softmax + attention softmax
     if (op->op == GGML_OP_RMS_NORM)    return true;   // Pre-attention and pre-FFN normalization
@@ -565,6 +563,7 @@ static bool ggml_backend_aie_device_offload_op(ggml_backend_dev_t dev, const str
         const auto uop = ggml_get_unary_op(op);
         if (uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_GELU) return true;
     }
+#endif
 
     return false;
 }

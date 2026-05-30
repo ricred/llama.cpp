@@ -542,12 +542,15 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             // the memory allocation handle is no longer needed after mapping
             CU_CHECK(cuMemRelease(handle));
 
-            // set access
+            // set access — WORKAROUND for ROCm gfx1151 APU:
+            // cuMemSetAccess only works on the FIRST mapping.
+            // Apply access to the ENTIRE pool (pool_addr + 0 → pool_size + reserve_size)
+            // instead of just the new mapping.
             CUmemAccessDesc access = {};
             access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
             access.location.id = device;
             access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-            CU_CHECK(cuMemSetAccess((CUdeviceptr)((char *)(pool_addr) + pool_size), reserve_size, &access, 1));
+            CU_CHECK(cuMemSetAccess(pool_addr, pool_size + reserve_size, &access, 1));
 
             // add to the pool
             pool_size += reserve_size;
