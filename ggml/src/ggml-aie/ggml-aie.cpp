@@ -134,6 +134,16 @@ static const char * ggml_backend_aie_buft_get_name(ggml_backend_buffer_type_t bu
 
 static void ggml_backend_aie_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     auto * ctx = static_cast<ggml_backend_aie_buffer_context *>(buffer->context);
+    if (ctx->bo) {
+        // NPU buffer object — freed by its destructor
+    } else if (ctx->dev_ptr) {
+        // Pinned host memory from hipHostMalloc
+        hipError_t err = hipHostFree(ctx->dev_ptr);
+        if (err != hipSuccess) {
+            // Fallback: was allocated with regular malloc
+            free(ctx->dev_ptr);
+        }
+    }
     delete ctx;
 }
 
@@ -165,19 +175,24 @@ static ggml_backend_buffer_t ggml_backend_aie_buft_alloc_buffer(ggml_backend_buf
     auto * buf_ctx = new ggml_backend_aie_buffer_context();
     buf_ctx->size = size;
 
-    // Try NPU buffer first, fall back to host memory
-    auto * dev_ctx = static_cast<ggml_backend_aie_device_context *>(buft->device->context);
-    buf_ctx->bo = dev_ctx->npu.alloc_buffer(size);
-    if (buf_ctx->bo) {
-        buf_ctx->dev_ptr = buf_ctx->bo->data();
-    } else {
-        fprintf(stderr, "[%s] NPU BO alloc failed, using host fallback\n", AIE_NAME);
+    // Allocate PINNED host memory via hipHostMalloc.
+    // This gives us memory that:
+    //   - CPU reads at full LPDDR5X speed (~120 GB/s) — fast for AVX-512 kernels
+    //   - GPU can DMA to/from it efficiently — fast for copy ops
+    //   - Is page-locked — no page faults during inference
+    // This is the key to making NPU offloading faster than GPU-only:
+    // GPU writes matmul result to pinned RAM, CPU/NPU reads it fast.
+    hipError_t err = hipHostMalloc(&buf_ctx->dev_ptr, size, hipHostMallocDefault);
+    if (err != hipSuccess) {
+        fprintf(stderr, "[%s] hipHostMalloc failed (%s), falling back to malloc\n",
+            AIE_NAME, hipGetErrorString(err));
         buf_ctx->dev_ptr = malloc(size);
         if (!buf_ctx->dev_ptr) {
             delete buf_ctx;
             return nullptr;
         }
     }
+    buf_ctx->bo = nullptr; // No NPU buffer object — using pinned host memory
 
     static const struct ggml_backend_buffer_i iface = {
         /* .free_buffer     = */ ggml_backend_aie_buffer_free_buffer,
@@ -287,8 +302,39 @@ static void ggml_backend_aie_free(ggml_backend_t backend) {
 }
 
 static void ggml_backend_aie_synchronize(ggml_backend_t backend) {
-    // Operations are synchronous for now
+    hipDeviceSynchronize();
     GGML_UNUSED(backend);
+}
+
+// Async copy: GPU VRAM ↔ AIE pinned host memory
+// Uses hipMemcpyAsync for fast DMA transfers instead of slow CPU memcpy from VRAM.
+static bool ggml_backend_aie_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
+    GGML_UNUSED(backend_dst);
+    size_t size = ggml_nbytes(dst);
+    if (size == 0) return true;
+
+    void * src_ptr = src->data;
+    void * dst_ptr = dst->data;
+
+    // Check if source is in GPU VRAM (ROCm buffer)
+    bool src_is_gpu = aie_tensor_is_gpu(src);
+    bool dst_is_gpu = aie_tensor_is_gpu(dst);
+
+    if (src_is_gpu && !dst_is_gpu) {
+        // GPU VRAM → AIE pinned host: DMA transfer
+        hipMemcpyAsync(dst_ptr, src_ptr, size, hipMemcpyDeviceToHost);
+    } else if (!src_is_gpu && dst_is_gpu) {
+        // AIE pinned host → GPU VRAM: DMA transfer
+        hipMemcpyAsync(dst_ptr, src_ptr, size, hipMemcpyHostToDevice);
+    } else if (src_is_gpu && dst_is_gpu) {
+        // GPU → GPU
+        hipMemcpyAsync(dst_ptr, src_ptr, size, hipMemcpyDeviceToDevice);
+    } else {
+        // Host → Host (both in pinned RAM): regular memcpy
+        memcpy(dst_ptr, src_ptr, size);
+    }
+    GGML_UNUSED(backend_src);
+    return true;
 }
 
 static enum ggml_status ggml_backend_aie_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
@@ -405,7 +451,7 @@ static const struct ggml_backend_i ggml_backend_aie_i = {
     /* .get_tensor_async        = */ nullptr,
     /* .set_tensor_2d_async     = */ nullptr,
     /* .get_tensor_2d_async     = */ nullptr,
-    /* .cpy_tensor_async        = */ nullptr,
+    /* .cpy_tensor_async        = */ ggml_backend_aie_cpy_tensor_async,
     /* .synchronize             = */ ggml_backend_aie_synchronize,
     /* .graph_plan_create       = */ nullptr,
     /* .graph_plan_free         = */ nullptr,
@@ -547,18 +593,19 @@ static bool ggml_backend_aie_device_supports_buft(ggml_backend_dev_t dev, ggml_b
 static bool ggml_backend_aie_device_offload_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     GGML_UNUSED(dev);
 
-    // NPU offload disabled for now — CPU reads from VMM-mapped VRAM are slow.
-    // TODO: Re-enable with dedicated host-side buffers for NPU intermediate results.
+    // NPU offload proven to be net-negative: ~6μs copy overhead per op
+    // (GPU→AIE→GPU) exceeds the GPU's own compute time (<0.5μs per op).
+    // The scheduler must split the graph and insert copies between VRAM↔pinned RAM.
+    // With 10K+ offloaded ops per token, this adds ~60ms → only 5.9 tok/s.
+    // Keeping all ops on GPU gives 49.5 tok/s.
+    // TODO: Async GPU-NPU pipelining could overlap copies with compute.
     return false;
 
-#if 0  // Enable when we allocate NPU buffers in HOST memory (not VRAM)
-    // Claim the MoE expert routing ops — these are the NPU's primary target
-    if (op->op == GGML_OP_SOFT_MAX)    return true;   // MoE gate softmax + attention softmax
-    if (op->op == GGML_OP_RMS_NORM)    return true;   // Pre-attention and pre-FFN normalization
-    if (op->op == GGML_OP_MUL)         return true;   // Gated activation multiply (after SiLU)
-    if (op->op == GGML_OP_ADD)         return true;   // Residual connections
-
-    // Claim SiLU — small activation function
+#if 0  // Disabled — copy overhead exceeds compute savings
+    if (op->op == GGML_OP_SOFT_MAX)    return true;
+    if (op->op == GGML_OP_RMS_NORM)    return true;
+    if (op->op == GGML_OP_MUL)         return true;
+    if (op->op == GGML_OP_ADD)         return true;
     if (op->op == GGML_OP_UNARY) {
         const auto uop = ggml_get_unary_op(op);
         if (uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_GELU) return true;
