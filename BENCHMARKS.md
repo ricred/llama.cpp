@@ -5,26 +5,24 @@
 **Branch:** feature/ggml-aie-npu-backend
 **Date:** 2026-05-31
 
-## Model Benchmarks (128-token generation, temperature=0.7)
+## Best Results (no-mmap, MTP where available)
 
-| Model | Size | Active | Config | Load | pp tok/s | tg tok/s | MTP Accept |
-|-------|------|--------|--------|------|----------|----------|------------|
-| **Qwen3.6-35B-A3B** | 26GB Q5_K | 3B | MTP=2, t=8 | 12s | 101 | **59.0** | 71% |
-| Qwen3.6-35B-A3B | 26GB Q5_K | 3B | base, t=8 | 12s | 147 | 49.4 | — |
-| **Qwen3.5-9B** | 5.5GB Q4_K | 9B | MTP=2, t=16 | 4s | 123 | **51.0** | 76% |
-| Qwen3.5-9B | 5.5GB Q4_K | 9B | base, t=16 | 2s | 167 | 36.2 | — |
-| Qwen3-Coder-Next | 46GB Q4_K | MoE SSM | t=8 | 34s | 112 | 50.0 | — |
-| Qwen3.6-27B | 16GB Q4_K | 27B dense | t=8 | 6s | 61 | 11.7 | — |
+| Model | Size | Active | Config | Load | pp tok/s | tg tok/s | MTP |
+|-------|------|--------|--------|------|----------|----------|-----|
+| **Qwen3.6-35B-A3B** | 26GB Q5_K | 3B MoE | MTP=2, t=8 | 3.2s | 98.6 | **65.6** | 84% |
+| Qwen3-Coder-Next | 46GB Q4_K | MoE SSM | t=8, no-mmap | 46s | 106.4 | 49.7 | — |
+| Qwen3.5-9B | 5.5GB Q4_K | 9B | MTP=2, t=16 | 1.1s | 116.4 | 48.4 | 72% |
+| Qwen3.6-27B | 16GB Q4_K | 27B dense | t=8 | 6.4s | 58.0 | 12.0 | — |
 
 ## Key Findings
 
 1. **MTP (Multi-Token Prediction) is the best optimization**: +19-41% speedup
-2. **MoE models punch above their weight**: 3B active params → 59 tok/s
+2. **MoE models punch above their weight**: 3B active params → 66 tok/s
 3. **Thread count 8 is optimal** for all models (32-core Zen 5 CPU)
-4. **GGML_CUDA_REGISTER_HOST=1** reduces load time by 21% (24s→19s)
-5. **Quantized KV cache is slower** on iGPU: f16 > q8/q4 for generation
+4. **Quantized KV cache is slower** on iGPU: f16 > q8/q4 for generation
 6. **Ngram speculative decoding is net-negative** at 33% acceptance
-7. **mmap hangs** with qwen3next architecture — needs buffer_from_host_ptr
+7. **mmap zero-copy implemented but slower on this APU** — cudaHostRegister works but GPU access to registered memory is slower than native VRAM
+8. **`--no-mmap` is the optimal flag** for this hardware
 
 ## Optimal Server Configs
 
