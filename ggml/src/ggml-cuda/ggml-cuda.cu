@@ -5065,12 +5065,17 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
     bool events = true;
 #endif
 
-    // Zero-copy buffer_from_host_ptr is only meaningful on integrated GPUs (APUs)
-    // where CPU and GPU share physical memory. On discrete GPUs, host memory
-    // would need to be copied over PCIe, so we disable this path.
+    // Zero-copy buffer_from_host_ptr for integrated GPUs (APUs).
+    // On AMD APUs (gfx1151 iGPU), cudaHostRegister works but registered memory has
+    // significantly worse GPU access patterns than native VRAM (PP -76%, TG -33%).
+    // Disabled by default — use GGML_CUDA_ENABLE_ZERO_COPY_MMAP=1 to enable.
+    // Recommendation: use --no-mmap for best performance on AMD APUs.
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, ctx->device));
-    bool buffer_from_host_ptr = prop.integrated;
+    bool buffer_from_host_ptr = false;
+    if (prop.integrated && getenv("GGML_CUDA_ENABLE_ZERO_COPY_MMAP") != nullptr) {
+        buffer_from_host_ptr = true;
+    }
 
     props->caps = {
         /* .async                 = */ true,
@@ -5097,9 +5102,8 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
 }
 
 // Zero-copy buffer_from_host_ptr for integrated GPUs (APUs).
-// On unified memory systems, host memory is already GPU-accessible.
-// We register the host memory via cudaHostRegister and get a device pointer
-// via cudaHostGetDevicePointer, creating a zero-copy mapping.
+// On unified memory systems, host memory can be mapped to GPU address space
+// via cudaHostRegister + hipHostGetDevicePointer.
 static ggml_backend_buffer_t ggml_backend_cuda_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
     GGML_UNUSED(max_tensor_size);
 
@@ -5116,8 +5120,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_device_buffer_from_host_ptr(ggml_
     ggml_cuda_set_device(device);
 
     // Register host memory so the GPU can access it directly.
-    // cudaHostRegisterPortable allows the memory to be used with any CUDA device.
-    // cudaHostRegisterReadOnly hints that the GPU will only read this memory (weights).
+    // Use Portable so it works across devices and ReadOnly since model weights are read-only.
     cudaError_t err = cudaHostRegister(ptr, size, cudaHostRegisterPortable | cudaHostRegisterReadOnly);
     if (err != cudaSuccess) {
         GGML_LOG_WARN("%s: cudaHostRegister failed for %zu bytes: %s\n", __func__, size, cudaGetErrorString(err));
@@ -5125,7 +5128,6 @@ static ggml_backend_buffer_t ggml_backend_cuda_device_buffer_from_host_ptr(ggml_
     }
 
     // Get the GPU-accessible pointer for the registered host memory.
-    // On integrated GPUs (APUs), this typically returns the same address (zero-copy).
     void * dev_ptr = nullptr;
 #ifdef USE_CUDA_HIP_HOST_GET_DEVICE_POINTER
     CUDA_CHECK(cudaHostGetDevicePointer(&dev_ptr, ptr, 0));
@@ -5135,12 +5137,12 @@ static ggml_backend_buffer_t ggml_backend_cuda_device_buffer_from_host_ptr(ggml_
 
     if (dev_ptr == nullptr) {
         CUDA_CHECK(cudaHostUnregister(ptr));
-        GGML_LOG_WARN("%s: host get device pointer returned null\n", __func__);
+        GGML_LOG_WARN("%s: hipHostGetDevicePointer returned null\n", __func__);
         return nullptr;
     }
 
-    GGML_LOG_INFO("%s: zero-copy mmap: host=%p device=%p size=%.1f GiB (device %d)\n",
-                   __func__, ptr, dev_ptr, size / (1024.0 * 1024.0 * 1024.0), device);
+    GGML_LOG_INFO("%s: zero-copy mmap: host=%p device=%p size=%.1f GiB\n",
+                   __func__, ptr, dev_ptr, size / (1024.0 * 1024.0 * 1024.0));
 
     auto * ctx = new ggml_backend_cuda_mapped_buffer_context(device, dev_ptr, ptr);
 
