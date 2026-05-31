@@ -1420,9 +1420,9 @@ bool llama_model_loader::load_all_data(
     std::vector<no_init<uint8_t>> read_buf;
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
-    // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
-    // NVMe raid configurations might require more / larger buffers.
-    constexpr size_t n_buffers = 4;
+    // 8 staging buffers for async uploads, each sized 64MB for efficient large model loading.
+    // 8 × 64MB = 512MB staging allows overlapping disk I/O with GPU DMA transfers.
+    constexpr size_t n_buffers = 8;
 
     size_t alignment = 1;
     for (const auto & file : files) {
@@ -1430,8 +1430,9 @@ bool llama_model_loader::load_all_data(
     }
 
     // Buffer size: balance between memory usage and I/O efficiency
-    // 64MB works well for NVMe drives
-    const size_t buffer_size = alignment != 1 ? 64 * 1024 * 1024 + 2 * alignment : 1 * 1024 * 1024;
+    // 64MB works well for NVMe drives and large models (e.g., 46GB MoE)
+    // Using 1MB for alignment==1 was too small, causing thousands of tiny uploads
+    const size_t buffer_size = 64 * 1024 * 1024 + 2 * alignment;
 
     std::vector<ggml_backend_buffer_t> host_buffers;
     std::vector<ggml_backend_event_t> events;
