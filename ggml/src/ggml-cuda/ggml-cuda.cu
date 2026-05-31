@@ -635,13 +635,38 @@ struct ggml_backend_cuda_buffer_context {
         name(GGML_CUDA_NAME + std::to_string(device)) {
     }
 
-    ~ggml_backend_cuda_buffer_context() {
+    virtual ~ggml_backend_cuda_buffer_context() {
         CUDA_CHECK(cudaFree(dev_ptr));
+    }
+};
+
+// Mapped buffer context for zero-copy mmap on integrated GPUs (APUs)
+// Unlike the regular buffer context, this does NOT free the device pointer
+// because it's a host-registered mapping, not a cudaMalloc'd buffer.
+struct ggml_backend_cuda_mapped_buffer_context : ggml_backend_cuda_buffer_context {
+    void * host_ptr = nullptr; // original host pointer (for hipHostUnregister)
+
+    ggml_backend_cuda_mapped_buffer_context(int device, void * dev_ptr, void * host_ptr) :
+        ggml_backend_cuda_buffer_context(device, dev_ptr), host_ptr(host_ptr) {
+    }
+
+    ~ggml_backend_cuda_mapped_buffer_context() override {
+        // Don't cudaFree — the dev_ptr is a mapped host pointer, not a GPU allocation.
+        // Instead, unregister the host memory so the OS can reclaim it.
+        dev_ptr = nullptr; // prevent base destructor from freeing
+        if (host_ptr) {
+            CUDA_CHECK(cudaHostUnregister(host_ptr));
+        }
     }
 };
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    delete ctx;
+}
+
+static void ggml_backend_cuda_mapped_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_backend_cuda_mapped_buffer_context * ctx = (ggml_backend_cuda_mapped_buffer_context *)buffer->context;
     delete ctx;
 }
 
@@ -750,6 +775,23 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
 
 static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
     /* .free_buffer     = */ ggml_backend_cuda_buffer_free_buffer,
+    /* .get_base        = */ ggml_backend_cuda_buffer_get_base,
+    /* .init_tensor     = */ ggml_backend_cuda_buffer_init_tensor,
+    /* .memset_tensor   = */ ggml_backend_cuda_buffer_memset_tensor,
+    /* .set_tensor      = */ ggml_backend_cuda_buffer_set_tensor,
+    /* .get_tensor      = */ ggml_backend_cuda_buffer_get_tensor,
+    /* .set_tensor_2d   = */ ggml_backend_cuda_buffer_set_tensor_2d,
+    /* .get_tensor_2d   = */ ggml_backend_cuda_buffer_get_tensor_2d,
+    /* .cpy_tensor      = */ ggml_backend_cuda_buffer_cpy_tensor,
+    /* .clear           = */ ggml_backend_cuda_buffer_clear,
+    /* .reset           = */ NULL,
+};
+
+// Mapped buffer interface for zero-copy mmap on integrated GPUs.
+// Same as regular buffer interface but uses mapped free and skips padding memset
+// (mmap'd memory is already readable by GPU, no need for cudaMemset).
+static const ggml_backend_buffer_i ggml_backend_cuda_mapped_buffer_interface = {
+    /* .free_buffer     = */ ggml_backend_cuda_mapped_buffer_free_buffer,
     /* .get_base        = */ ggml_backend_cuda_buffer_get_base,
     /* .init_tensor     = */ ggml_backend_cuda_buffer_init_tensor,
     /* .memset_tensor   = */ ggml_backend_cuda_buffer_memset_tensor,
@@ -5023,10 +5065,17 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
     bool events = true;
 #endif
 
+    // Zero-copy buffer_from_host_ptr is only meaningful on integrated GPUs (APUs)
+    // where CPU and GPU share physical memory. On discrete GPUs, host memory
+    // would need to be copied over PCIe, so we disable this path.
+    cudaDeviceProp prop;
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, ctx->device));
+    bool buffer_from_host_ptr = prop.integrated;
+
     props->caps = {
         /* .async                 = */ true,
         /* .host_buffer           = */ host_buffer,
-        /* .buffer_from_host_ptr  = */ false,
+        /* .buffer_from_host_ptr  = */ buffer_from_host_ptr,
         /* .events                = */ events,
     };
 }
@@ -5045,6 +5094,58 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_
 static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(ggml_backend_dev_t dev) {
     GGML_UNUSED(dev);
     return ggml_backend_cuda_host_buffer_type();
+}
+
+// Zero-copy buffer_from_host_ptr for integrated GPUs (APUs).
+// On unified memory systems, host memory is already GPU-accessible.
+// We register the host memory via cudaHostRegister and get a device pointer
+// via cudaHostGetDevicePointer, creating a zero-copy mapping.
+static ggml_backend_buffer_t ggml_backend_cuda_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
+    GGML_UNUSED(max_tensor_size);
+
+    ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+    int device = dev_ctx->device;
+
+    // Only supported on integrated GPUs (APUs) where CPU and GPU share physical memory.
+    cudaDeviceProp prop;
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+    if (!prop.integrated) {
+        return nullptr;
+    }
+
+    ggml_cuda_set_device(device);
+
+    // Register host memory so the GPU can access it directly.
+    // cudaHostRegisterPortable allows the memory to be used with any CUDA device.
+    // cudaHostRegisterReadOnly hints that the GPU will only read this memory (weights).
+    cudaError_t err = cudaHostRegister(ptr, size, cudaHostRegisterPortable | cudaHostRegisterReadOnly);
+    if (err != cudaSuccess) {
+        GGML_LOG_WARN("%s: cudaHostRegister failed for %zu bytes: %s\n", __func__, size, cudaGetErrorString(err));
+        return nullptr;
+    }
+
+    // Get the GPU-accessible pointer for the registered host memory.
+    // On integrated GPUs (APUs), this typically returns the same address (zero-copy).
+    void * dev_ptr = nullptr;
+#ifdef USE_CUDA_HIP_HOST_GET_DEVICE_POINTER
+    CUDA_CHECK(cudaHostGetDevicePointer(&dev_ptr, ptr, 0));
+#else
+    CUDA_CHECK(hipHostGetDevicePointer(&dev_ptr, ptr, 0));
+#endif
+
+    if (dev_ptr == nullptr) {
+        CUDA_CHECK(cudaHostUnregister(ptr));
+        GGML_LOG_WARN("%s: host get device pointer returned null\n", __func__);
+        return nullptr;
+    }
+
+    GGML_LOG_INFO("%s: zero-copy mmap: host=%p device=%p size=%.1f GiB (device %d)\n",
+                   __func__, ptr, dev_ptr, size / (1024.0 * 1024.0 * 1024.0), device);
+
+    auto * ctx = new ggml_backend_cuda_mapped_buffer_context(device, dev_ptr, ptr);
+
+    ggml_backend_buffer_type_t buft = ggml_backend_cuda_buffer_type(device);
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_mapped_buffer_interface, ctx, size);
 }
 
 // TODO: move these functions here
@@ -5501,7 +5602,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .init_backend            = */ ggml_backend_cuda_device_init_backend,
     /* .get_buffer_type         = */ ggml_backend_cuda_device_get_buffer_type,
     /* .get_host_buffer_type    = */ ggml_backend_cuda_device_get_host_buffer_type,
-    /* .buffer_from_host_ptr    = */ NULL,
+    /* .buffer_from_host_ptr    = */ ggml_backend_cuda_device_buffer_from_host_ptr,
     /* .supports_op             = */ ggml_backend_cuda_device_supports_op,
     /* .supports_buft           = */ ggml_backend_cuda_device_supports_buft,
     /* .offload_op              = */ ggml_backend_cuda_device_offload_op,
