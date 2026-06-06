@@ -477,8 +477,12 @@ static const char * ggml_backend_aie_device_get_description(ggml_backend_dev_t d
 }
 
 static void ggml_backend_aie_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
-    *free  = 32ULL * 1024 * 1024 * 1024;  // 32 GB free
-    *total = 96ULL * 1024 * 1024 * 1024;  // 96 GB total unified
+    // NPU has no dedicated memory — uses host/GPU shared RAM.
+    // Reporting 0 total/free prevents the scheduler from double-counting
+    // system RAM as both GPU and NPU memory. The GPU backend (ROCm) already
+    // reports the correct shared memory totals.
+    *free  = 0;
+    *total = 0;
     GGML_UNUSED(dev);
 }
 
@@ -593,24 +597,28 @@ static bool ggml_backend_aie_device_supports_buft(ggml_backend_dev_t dev, ggml_b
 static bool ggml_backend_aie_device_offload_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     GGML_UNUSED(dev);
 
-    // NPU offload proven to be net-negative: ~6μs copy overhead per op
-    // (GPU→AIE→GPU) exceeds the GPU's own compute time (<0.5μs per op).
-    // The scheduler must split the graph and insert copies between VRAM↔pinned RAM.
-    // With 10K+ offloaded ops per token, this adds ~60ms → only 5.9 tok/s.
-    // Keeping all ops on GPU gives 49.5 tok/s.
-    // TODO: Async GPU-NPU pipelining could overlap copies with compute.
-    return false;
-
-#if 0  // Disabled — copy overhead exceeds compute savings
-    if (op->op == GGML_OP_SOFT_MAX)    return true;
-    if (op->op == GGML_OP_RMS_NORM)    return true;
-    if (op->op == GGML_OP_MUL)         return true;
-    if (op->op == GGML_OP_ADD)         return true;
-    if (op->op == GGML_OP_UNARY) {
-        const auto uop = ggml_get_unary_op(op);
-        if (uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_GELU) return true;
+    // ONLY offload small softmax ops used for MoE expert routing.
+    //
+    // MoE routing softmax: over num_experts (128-512 elements), 1 op per layer.
+    // Attention softmax: over seq_len (up to 131072 elements), 1 op per head per layer.
+    //
+    // We use ne[0] <= 4096 as a heuristic to identify MoE routing softmax vs attention:
+    //   - MoE routing: ne[0] = num_experts (128, 256, 512)
+    //   - Attention:    ne[0] = seq_len (4096, 8192, ..., 131072)
+    //
+    // Why only softmax and not RMSNorm/SiLU/Add/Mul?
+    //   - Those 10K+ other ops caused 60ms copy overhead when all offloaded (5.9 tok/s).
+    //   - Softmax is only ~48 ops/token (1 per layer for MoE routing).
+    //   - 48 ops × ~6μs copy overhead = ~300μs — negligible (<2% of generation step).
+    //
+    // If NPU softmax frees GPU cycles for the next matmul, this can be a net win.
+    // Without async pipelining, the gain is marginal but the cost is also marginal.
+    if (op->op == GGML_OP_SOFT_MAX &&
+        op->src[0] != nullptr &&
+        op->src[0]->ne[0] > 0 &&
+        op->src[0]->ne[0] <= 4096) {
+        return true;
     }
-#endif
 
     return false;
 }

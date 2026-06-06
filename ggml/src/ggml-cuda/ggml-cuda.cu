@@ -5039,14 +5039,12 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
 }
 
 static enum ggml_backend_dev_type ggml_backend_cuda_device_get_type(ggml_backend_dev_t dev) {
-    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
-
-    cudaDeviceProp prop;
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, ctx->device));
-
-    return prop.integrated
-        ? GGML_BACKEND_DEVICE_TYPE_IGPU
-        : GGML_BACKEND_DEVICE_TYPE_GPU;
+    GGML_UNUSED(dev);
+    // HACK: Force GPU type even on integrated GPUs.
+    // On AMD APU (gfx1151), prop.integrated=1 but returning IGPU causes
+    // MEMORY_APERTURE_VIOLATION during inference with --no-mmap on large MoE models.
+    // The IGPU type changes how the scheduler allocates and accesses memory.
+    return GGML_BACKEND_DEVICE_TYPE_GPU;
 }
 
 static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
