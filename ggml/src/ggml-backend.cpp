@@ -913,10 +913,6 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
         }
         // skip ROPE since the rope freqs tensor is too small to choose a backend based on it
         // not an ideal solution
-        if (src->buffer != NULL && (tensor->op == GGML_OP_SOFT_MAX || tensor->op == GGML_OP_RMS_NORM || tensor->op == GGML_OP_ADD)) {
-            // fprintf(stderr, "[SCHED-DBG] op=%s src_usage=%d src_buft=%s\n",
-            //     ggml_op_name(tensor->op), (int)src->buffer->usage, ggml_backend_buft_name(src->buffer->buft));
-        }
         if (tensor->op != GGML_OP_ROPE && src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
             int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
             // check if a backend with higher prio wants to offload the op
@@ -924,28 +920,6 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
                 for (int b = 0; b < src_backend_id; b++) {
                     if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
                         SET_CAUSE(tensor, "1.off");
-                        return b;
-                    }
-                }
-            }
-            // Extended offload: allow accelerator backends (e.g. AIE/NPU) to offload
-            // lightweight ops from GPU on unified memory systems where the accelerator
-            // can read GPU buffers directly. This frees GPU cycles for heavy matmul.
-            if (sched->op_offload) {
-                for (int b = 0; b < src_backend_id; b++) {
-                    auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(sched->backends[b]));
-                    bool sup_op = ggml_backend_supports_op(sched->backends[b], tensor);
-                    bool off_op = ggml_backend_offload_op(sched->backends[b], tensor);
-                    bool sup_buft = ggml_backend_supports_buft(sched->backends[b], src->buffer->buft);
-                    // fprintf(stderr, "[SCHED-TRY] b=%d op=%s dev_type=%d sup_op=%d off_op=%d sup_buft=%d backend_name=%s src_buft_name=%s src_buf=%p src_buft=%p\n",
-                    //     b, ggml_op_name(tensor->op), (int)dev_type, sup_op, off_op, sup_buft,
-                    //     ggml_backend_name(sched->backends[b]),
-                    //     src->buffer ? ggml_backend_buft_name(src->buffer->buft) : "null_buf",
-                    //     (void*)src->buffer, (void*)(src->buffer ? src->buffer->buft : nullptr));
-                    if (dev_type == GGML_BACKEND_DEVICE_TYPE_ACCEL && sup_op && off_op && sup_buft) {
-                        // fprintf(stderr, "[SCHED] ACC offload: op=%s backend=%d src_bkt=%s\n",
-                        //     ggml_op_name(tensor->op), b, ggml_backend_buft_name(src->buffer->buft));
-                        SET_CAUSE(tensor, "1.acc");
                         return b;
                     }
                 }
@@ -1030,35 +1004,6 @@ static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, stru
 }
 
 static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, struct ggml_tensor * node, int cur_backend_id, int * node_backend_id) {
-    // First: check if an ACCEL backend wants to offload this op from GPU
-    // On unified memory systems, ACCEL can read GPU buffers directly
-    if (sched->op_offload) {
-        auto cur_dev_type = ggml_backend_dev_type(ggml_backend_get_device(sched->backends[cur_backend_id]));
-        if (node->op == GGML_OP_SOFT_MAX || node->op == GGML_OP_RMS_NORM) {
-            // debug: offload scheduling trace (disabled for performance)
-            // fprintf(stderr, "[SET-IF-SUP] op=%s cur=%d cur_type=%d n_backends=%d op_offload=%d\n",
-            //     ggml_op_name(node->op), cur_backend_id, (int)cur_dev_type, sched->n_backends, sched->op_offload);
-            // for (int b = 0; b < sched->n_backends; b++) {
-            //     auto dt = ggml_backend_dev_type(ggml_backend_get_device(sched->backends[b]));
-            //     fprintf(stderr, "  b=%d dev_type=%d supports=%d offload=%d\n",
-            //         b, (int)dt, ggml_backend_supports_op(sched->backends[b], node),
-            //         ggml_backend_offload_op(sched->backends[b], node));
-            // }
-        }
-        if (cur_dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || cur_dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-            for (int b = 0; b < sched->n_backends; b++) {
-                auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(sched->backends[b]));
-                if (dev_type == GGML_BACKEND_DEVICE_TYPE_ACCEL &&
-                    ggml_backend_supports_op(sched->backends[b], node) &&
-                    ggml_backend_offload_op(sched->backends[b], node)) {
-                    *node_backend_id = b;
-                    SET_CAUSE(node, "2.acc");
-                    return;
-                }
-            }
-        }
-    }
-    // Default: assign to the current backend
     if (ggml_backend_supports_op(sched->backends[cur_backend_id], node)) {
         *node_backend_id = cur_backend_id;
         SET_CAUSE(node, "2.sup");
@@ -1240,38 +1185,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     }
                 }
             }
-            // ACCEL offload override: if an ACCEL backend (e.g., AIE/NPU) wants to
-            // offload this op from GPU, prefer it — even if inputs are in GPU buffers.
-            // On unified memory systems, the ACCEL can read GPU buffers directly.
-            if (node->op == GGML_OP_SOFT_MAX || node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_MUL) {
-                // fprintf(stderr, "[SCHED-PRE-OVR] op=%s assigned=%d op_offload=%d n_backends=%d\n",
-                //     ggml_op_name(node->op), *node_backend_id, sched->op_offload, sched->n_backends);
-            }
-            if (sched->op_offload && *node_backend_id >= 0) {
-                auto cur_dev_type = ggml_backend_dev_type(ggml_backend_get_device(sched->backends[*node_backend_id]));
-                if (node->op == GGML_OP_SOFT_MAX || node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_ADD || node->op == GGML_OP_MUL) {
-                    // fprintf(stderr, "[SCHED-OVR] op=%s assigned=%d cur_type=%d op_offload=%d\n",
-                    //     ggml_op_name(node->op), *node_backend_id, (int)cur_dev_type, sched->op_offload);
-                }
-                if (cur_dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || cur_dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                    for (int b = 0; b < sched->n_backends; b++) {
-                        auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(sched->backends[b]));
-                        if (dev_type == GGML_BACKEND_DEVICE_TYPE_ACCEL &&
-                            ggml_backend_supports_op(sched->backends[b], node) &&
-                            ggml_backend_offload_op(sched->backends[b], node)) {
-                            // fprintf(stderr, "[SCHED-ACC] OFFLOADING op=%s from GPU to ACCEL backend %d\n", ggml_op_name(node->op), b);
-                            *node_backend_id = b;
-                            SET_CAUSE(node, "3.acc");
-                            break;
-                        }
-                    }
-                }
-            }
         } else {
             // assigned node: upgrade to higher prio backend if possible
-            if (node->op == GGML_OP_SOFT_MAX || node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_ADD || node->op == GGML_OP_MUL) {
-                // fprintf(stderr, "[SCHED-ELSE] op=%s assigned=%d\n", ggml_op_name(node->op), *node_backend_id);
-            }
             for (int b = 0; b < *node_backend_id; b++) {
                 if (sched->bufts[b] == sched->bufts[*node_backend_id] && ggml_backend_supports_op(sched->backends[b], node)) {
                     bool supported = true;
@@ -1289,26 +1204,6 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         *node_backend_id = b;
                         SET_CAUSE(node, "3.upg");
                         break;
-                    }
-                }
-            }
-            // ACC offload for assigned nodes: if this node was assigned to GPU
-            // but an ACCEL backend (e.g. AIE/NPU) wants to offload it, prefer the ACCEL.
-            // On unified memory systems, the ACCEL can read GPU buffers directly.
-            if (sched->op_offload) {
-                auto cur_dev_type = ggml_backend_dev_type(ggml_backend_get_device(sched->backends[*node_backend_id]));
-                if (cur_dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || cur_dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                    for (int b = 0; b < sched->n_backends; b++) {
-                        auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(sched->backends[b]));
-                        if (dev_type == GGML_BACKEND_DEVICE_TYPE_ACCEL &&
-                            ggml_backend_supports_op(sched->backends[b], node) &&
-                            ggml_backend_offload_op(sched->backends[b], node)) {
-                            // fprintf(stderr, "[SCHED-ACC] OFFLOAD op=%s from GPU(%d) to ACCEL(%d)\n",
-                            //     ggml_op_name(node->op), *node_backend_id, b);
-                            *node_backend_id = b;
-                            SET_CAUSE(node, "3.acc2");
-                            break;
-                        }
                     }
                 }
             }

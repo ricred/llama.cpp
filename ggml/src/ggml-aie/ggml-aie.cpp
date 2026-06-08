@@ -48,16 +48,31 @@ static bool aie_tensor_is_gpu(const struct ggml_tensor * t) {
 // With VMM=OFF, we need hipMemcpy — but this is now disabled in offload_op.
 struct aie_tensor_host_data {
     void * host_ptr;
-    void * alloc_ptr;  // non-null if we allocated a temp buffer (VMM=OFF fallback)
+    void * alloc_ptr;  // non-null if we allocated a temp buffer for GPU→host copy
     size_t size;
+    bool is_gpu;       // track whether the original tensor is in GPU VRAM
 
-    aie_tensor_host_data(const struct ggml_tensor * t) : host_ptr(nullptr), alloc_ptr(nullptr), size(0) {
+    aie_tensor_host_data(const struct ggml_tensor * t) : host_ptr(nullptr), alloc_ptr(nullptr), size(0), is_gpu(false) {
         if (!t || !t->data) return;
         size = ggml_nbytes(t);
-        if (aie_tensor_is_gpu(t)) {
-            // VMM=ON: GPU VRAM is mapped to CPU — zero-copy!
-            host_ptr = t->data;
+        is_gpu = aie_tensor_is_gpu(t);
+        if (is_gpu) {
+            // GPU VRAM is NOT directly CPU-accessible without VMM.
+            // Allocate a temp host buffer and hipMemcpy the data over.
+            alloc_ptr = malloc(size);
+            if (alloc_ptr) {
+                hipError_t err = hipMemcpy(alloc_ptr, t->data, size, hipMemcpyDeviceToHost);
+                if (err != hipSuccess) {
+                    fprintf(stderr, "[AIE] hipMemcpy D→H failed: %s\n", hipGetErrorString(err));
+                    free(alloc_ptr);
+                    alloc_ptr = nullptr;
+                    host_ptr = nullptr;
+                    return;
+                }
+                host_ptr = alloc_ptr;
+            }
         } else {
+            // CPU/AIE buffer — direct pointer access
             host_ptr = t->data;
         }
     }
@@ -66,10 +81,26 @@ struct aie_tensor_host_data {
         if (alloc_ptr) free(alloc_ptr);
     }
 
-    // Copy result back to GPU if needed (VMM=OFF only)
+    // Copy result back to GPU if the original tensor was in VRAM
     void write_back(struct ggml_tensor * t) {
-        if (aie_tensor_is_gpu(t) && alloc_ptr) {
-            hipMemcpy(t->data, alloc_ptr, size, hipMemcpyHostToDevice);
+        if (is_gpu && alloc_ptr && host_ptr) {
+            hipError_t err = hipMemcpy(t->data, alloc_ptr, size, hipMemcpyHostToDevice);
+            if (err != hipSuccess) {
+                fprintf(stderr, "[AIE] hipMemcpy H→D write_back failed: %s\n", hipGetErrorString(err));
+            }
+            // Verify: read back and compare
+            static int verify_count = 0;
+            if (verify_count < 3 && size >= 20) {
+                float verify_buf[5];
+                hipMemcpy(verify_buf, t->data, 20, hipMemcpyDeviceToHost);
+                fprintf(stderr, "[AIE-VERIFY] write_back #%d: wrote=[%.4f %.4f %.4f %.4f %.4f] readback=[%.4f %.4f %.4f %.4f %.4f] match=%d\n",
+                    verify_count,
+                    ((float*)alloc_ptr)[0], ((float*)alloc_ptr)[1], ((float*)alloc_ptr)[2],
+                    ((float*)alloc_ptr)[3], ((float*)alloc_ptr)[4],
+                    verify_buf[0], verify_buf[1], verify_buf[2], verify_buf[3], verify_buf[4],
+                    memcmp(alloc_ptr, verify_buf, 20) == 0);
+                verify_count++;
+            }
         }
     }
 };

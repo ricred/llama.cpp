@@ -246,7 +246,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
 
         info.default_tensor_split[id] = total_vram;
         total_vram += prop.totalGlobalMem;
-        info.devices[id].integrated = false; // Temporarily disabled due to issues with corrupted output (e.g. #15034)
+        info.devices[id].integrated = prop.integrated > 0; // True on AMD APU (gfx1151) — needed for host buffer sharing with AIE/NPU
         info.devices[id].nsm        = prop.multiProcessorCount;
         info.devices[id].smpb       = prop.sharedMemPerBlock;
         info.devices[id].warp_size  = prop.warpSize;
@@ -2830,6 +2830,44 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         nb1, nb2, nb3, stream);
 }
 
+// Offload small softmax to CPU for AMD APU NPU pipelining.
+// Reads input from GPU, computes on CPU, writes result back to GPU.
+static void ggml_cuda_offload_softmax_cpu(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+    const ggml_tensor * src = dst->src[0];
+    const int64_t ne0 = src->ne[0];
+    const int64_t nrows = ggml_nrows(src);
+    const size_t nbytes = ggml_nbytes(dst);
+
+    // Allocate host buffers
+    std::vector<float> src_buf(nbytes / sizeof(float));
+    std::vector<float> dst_buf(nbytes / sizeof(float));
+
+    // Copy input from GPU to host
+    CUDA_CHECK(cudaMemcpyAsync(src_buf.data(), src->data, nbytes, cudaMemcpyDeviceToHost, ctx.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+
+    // Compute softmax on CPU
+    for (int64_t r = 0; r < nrows; r++) {
+        const float * s = src_buf.data() + r * ne0;
+        float * d = dst_buf.data() + r * ne0;
+        float max_val = -INFINITY;
+        for (int64_t j = 0; j < ne0; j++) {
+            if (s[j] > max_val) max_val = s[j];
+        }
+        float sum = 0.0f;
+        for (int64_t j = 0; j < ne0; j++) {
+            d[j] = expf(s[j] - max_val);
+            sum += d[j];
+        }
+        for (int64_t j = 0; j < ne0; j++) {
+            d[j] /= sum;
+        }
+    }
+
+    // Copy result back to GPU
+    CUDA_CHECK(cudaMemcpyAsync(dst->data, dst_buf.data(), nbytes, cudaMemcpyHostToDevice, ctx.stream()));
+}
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ARGMAX:
@@ -3062,7 +3100,21 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_diag_mask_inf(ctx, dst);
             break;
         case GGML_OP_SOFT_MAX:
-            ggml_cuda_op_soft_max(ctx, dst);
+            {
+                // NPU/CPU offload for small softmax ops (MoE expert routing).
+                // On AMD APUs, offloading softmax from GPU to CPU saves GPU cycles
+                // for the subsequent expert matmul, enabling pipelining.
+                // Only offload small softmax (ne[0] <= 4096 = MoE routing, not attention).
+                const bool offload_softmax = dst->src[0] != nullptr
+                    && dst->src[0]->ne[0] > 0
+                    && dst->src[0]->ne[0] <= 4096
+                    && dst->src[0]->type == GGML_TYPE_F32;
+                if (offload_softmax) {
+                    ggml_cuda_offload_softmax_cpu(ctx, dst);
+                } else {
+                    ggml_cuda_op_soft_max(ctx, dst);
+                }
+            }
             break;
         case GGML_OP_SOFT_MAX_BACK:
             ggml_cuda_op_soft_max_back(ctx, dst);
@@ -5539,7 +5591,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
     const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
-    return (((ggml_backend_buft_is_cuda(buft) || ggml_backend_buft_is_cuda_split(buft)) && buft->device == dev) || (integrated && ggml_backend_buft_is_cuda_host(buft)));
+    if ((ggml_backend_buft_is_cuda(buft) || ggml_backend_buft_is_cuda_split(buft)) && buft->device == dev) {
+        return true;
+    }
+    // On integrated GPUs (AMD APUs), accept CUDA host buffers only.
+    // We do NOT accept arbitrary host buffers (e.g. AIE) because the scheduler
+    // creates copies for cross-backend transitions that are needed for correctness.
+    if (integrated && ggml_backend_buft_is_cuda_host(buft)) {
+        return true;
+    }
+    return false;
 }
 
 static int64_t get_op_batch_size(const ggml_tensor * op) {

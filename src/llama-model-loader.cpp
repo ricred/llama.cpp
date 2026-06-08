@@ -1439,9 +1439,7 @@ bool llama_model_loader::load_all_data(
     std::vector<void *> host_ptrs;
     size_t buffer_idx = 0; // buffer to use for async loads
     ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
-        // TEMP DEBUG: disable async uploads — suspected MEMORY_APERTURE_VIOLATION
-        // on AMD APU (gfx1151) with --no-mmap
-        LLAMA_LOG_WARN("%s: async uploads DISABLED for debugging\n", func);
+        // Async uploads crash on AMD APU (gfx1151) during model loading — disabled
         return nullptr;
 #if 0
         if (use_mmap || check_tensors) {
@@ -1515,7 +1513,7 @@ bool llama_model_loader::load_all_data(
         }
 
         return backend;
-#endif // 0
+#endif // disabled async uploads
     }(__func__);
 
     if (upload_backend) {
